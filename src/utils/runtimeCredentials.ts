@@ -14,40 +14,73 @@ export interface RuntimeCredentialsFile {
   secrets: Record<string, string>;
 }
 
+/**
+ * Aşama 4 (file version 2): a named identity the feature selects with
+ * `the API request uses credential "X"` / `I act as "X"`. The BE writes only names the run's features use.
+ * `token`/`expiresAt` are a BE-acquired token (TOKEN_CURL / KEYCLOAK); `storageStatePath` is a WEB session.
+ */
+export interface RuntimeProfile {
+  type: RuntimeCredentialType;
+  secrets?: Record<string, string>;
+  token?: string;
+  expiresAt?: string;
+  storageStatePath?: string;
+}
+
 let cachedFile: RuntimeCredentialsFile | null | undefined;
+let cachedProfiles: Record<string, RuntimeProfile> | undefined;
 
 /** Test-only: clear in-memory credentials cache between cases. */
 export function resetRuntimeCredentialsCacheForTests(): void {
   cachedFile = undefined;
+  cachedProfiles = undefined;
 }
 
-/** Read job-scoped credentials JSON (COTESTER_RUNTIME_CREDENTIALS_FILE); never log contents. */
-export function loadRuntimeCredentialsFile(): RuntimeCredentialsFile | null {
-  if (cachedFile !== undefined) {
-    return cachedFile;
-  }
+function isProfile(value: unknown): value is RuntimeProfile {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as RuntimeProfile;
+  return typeof v.type === 'string' && (v.secrets == null || typeof v.secrets === 'object');
+}
+
+function readCredentialsJson(): unknown {
   const filePath = process.env.COTESTER_RUNTIME_CREDENTIALS_FILE?.trim();
-  if (!filePath || !fs.existsSync(filePath)) {
-    cachedFile = null;
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
     return null;
   }
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      typeof (parsed as RuntimeCredentialsFile).type === 'string' &&
-      (parsed as RuntimeCredentialsFile).secrets &&
-      typeof (parsed as RuntimeCredentialsFile).secrets === 'object'
-    ) {
-      cachedFile = parsed as RuntimeCredentialsFile;
-      return cachedFile;
-    }
-  } catch {
-    // ignore — env injection is primary
-  }
+}
+
+function loadAll(): void {
+  const parsed = readCredentialsJson();
   cachedFile = null;
-  return null;
+  cachedProfiles = {};
+  if (!parsed || typeof parsed !== 'object') return;
+  const p = parsed as RuntimeCredentialsFile & { profiles?: unknown };
+  if (typeof p.type === 'string' && p.secrets && typeof p.secrets === 'object') {
+    cachedFile = { type: p.type, secrets: p.secrets };
+  }
+  if (p.profiles && typeof p.profiles === 'object') {
+    for (const [name, value] of Object.entries(p.profiles as Record<string, unknown>)) {
+      if (name && isProfile(value)) cachedProfiles[name] = value;
+    }
+  }
+}
+
+/** Named identities from the credentials file (v2). Empty when none were provided. */
+export function loadRuntimeProfiles(): Record<string, RuntimeProfile> {
+  if (cachedProfiles === undefined) loadAll();
+  return cachedProfiles ?? {};
+}
+
+/**
+ * Read the job's default identity (COTESTER_RUNTIME_CREDENTIALS_FILE); never log contents.
+ * Returns null when the file only carries named profiles (see {@link loadRuntimeProfiles}).
+ */
+export function loadRuntimeCredentialsFile(): RuntimeCredentialsFile | null {
+  if (cachedFile === undefined) loadAll();
+  return cachedFile ?? null;
 }
 
 function putIfBlank(key: string, value: string | undefined): void {

@@ -3,6 +3,7 @@
  * Not locator self-heal / scenario retry — HTTP-level token refresh + optional safe retry.
  */
 import { ApiContext } from '../core/api/apiContext';
+import { credentialNotProvidedError, getRuntimeProfile, profileCanRenew, tokenForProfile } from './credentialProfiles';
 import { ApiClient } from '../core/api/apiClient';
 import { getByJsonPath } from './assertionChecks';
 import {
@@ -36,6 +37,8 @@ export type LastHttpSendSnapshot = {
   resolvedBody: string | Buffer | null;
   isForm: boolean;
   authMode: RuntimeAuthMode;
+  /** Aşama 4: named identity used for this send (`the API request uses credential "X"`). */
+  credentialName?: string;
   /** Bearer loaded from scenario variable (managed chain). */
   bearerFromScenarioVariable?: string;
   managedFingerprint?: string;
@@ -63,6 +66,8 @@ export type RecoveryOutcome = {
   newGeneration?: number;
   values?: Record<string, string>;
   failClosedMessage?: string;
+  /** Named-credential recovery: the token must not be written into scenario variables. */
+  skipScenarioVars?: boolean;
   note: string;
 };
 
@@ -114,6 +119,20 @@ export function evaluateRecoveryEligibility(input: {
     return {
       eligible: true,
       reason: 'unexpected_401_with_managed_bearer',
+      httpRetryAllowed: isSafeRetryMethod(snapshot.method),
+    };
+  }
+  // Named identity: only that name's token renews; never falls through to the default profile.
+  if (snapshot.credentialName) {
+    if (snapshot.bearerFromScenarioVariable || !profileCanRenew(snapshot.credentialName)) {
+      return { eligible: false, reason: 'named_credential_not_renewable', httpRetryAllowed: false };
+    }
+    if (snapshot.authMode !== 'BEARER' && snapshot.authMode !== 'KEYCLOAK') {
+      return { eligible: false, reason: 'named_credential_not_bearer', httpRetryAllowed: false };
+    }
+    return {
+      eligible: true,
+      reason: 'unexpected_401_with_named_credential',
       httpRetryAllowed: isSafeRetryMethod(snapshot.method),
     };
   }
@@ -449,6 +468,44 @@ export async function runAuthRecovery(input: {
 
   input.snapshot.recoveryAttempted = true;
   setLastHttpSendSnapshot(input.snapshot);
+
+  if (eligibility.reason === 'unexpected_401_with_named_credential') {
+    const name = input.snapshot.credentialName!;
+    try {
+      const found = getRuntimeProfile(name);
+      if (!found) throw credentialNotProvidedError(name);
+      const token = await tokenForProfile(found.name, found.profile, { forceRefresh: true });
+      if (!token?.trim()) {
+        return {
+          attempted: true,
+          tokenRefreshed: false,
+          httpRetried: false,
+          failClosedMessage: `Credential "${found.name}" renewal produced an empty token (fail-closed).`,
+          note: 'named_credential_empty',
+        };
+      }
+      return {
+        attempted: true,
+        tokenRefreshed: true,
+        httpRetried: eligibility.httpRetryAllowed,
+        values: { [`credential:${found.name}`]: token },
+        skipScenarioVars: true,
+        note: eligibility.httpRetryAllowed
+          ? 'named_credential_refreshed_http_retry_pending'
+          : `named_credential_refreshed_no_http_retry_for_${(input.snapshot.method || 'METHOD').toUpperCase()}`,
+      };
+    } catch (error) {
+      return {
+        attempted: true,
+        tokenRefreshed: false,
+        httpRetried: false,
+        failClosedMessage: safeFailMessage(
+          error instanceof Error ? error.message : 'Named credential recovery failed',
+        ),
+        note: 'named_credential_refresh_failed',
+      };
+    }
+  }
 
   // TOKEN_CURL path: clear env token and reacquire once (no managed fingerprint).
   if (eligibility.reason === 'unexpected_401_with_token_curl') {

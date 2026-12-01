@@ -1,3 +1,4 @@
+import { authModeForProfileType, credentialNotProvidedError, getRuntimeProfile } from '../../../utils/credentialProfiles';
 import { After, Given, When, Then, DataTable } from '@cucumber/cucumber';
 import { expect } from '@playwright/test';
 import { ApiContext } from '../../../core/api/apiContext';
@@ -70,6 +71,8 @@ import {
 
 type GenericHttpState = {
   authMode: RuntimeAuthMode;
+  /** Aşama 4: named identity (`the API request uses credential "X"`); cleared by the auth-mode step. */
+  credentialName?: string;
   bearerToken?: string;
   apiKeyHeader?: string;
   apiKeyQuery?: string;
@@ -114,6 +117,7 @@ function state(): GenericHttpState {
   if (!g.__cotesterGenericHttp) {
     g.__cotesterGenericHttp = {
       authMode: 'NONE' as RuntimeAuthMode,
+      credentialName: undefined,
       bearerToken: undefined,
       apiKeyHeader: undefined,
       apiKeyQuery: undefined,
@@ -425,6 +429,31 @@ Given(
   },
 );
 
+/**
+ * Aşama 4: select a named identity for the following request(s). The name is a Credential Profile name the BE
+ * provided to this run. Without an explicit auth mode, the mode follows the profile type. Scenario variables are
+ * not touched, so values extracted under one identity stay available under another.
+ */
+Given('the API request uses credential {string}', async function (name: string) {
+  const found = getRuntimeProfile(name);
+  if (!found) {
+    throw credentialNotProvidedError(name);
+  }
+  const s = state();
+  s.credentialName = found.name;
+  s.bearerToken = undefined;
+  if (s.authMode === 'NONE') {
+    const mode = authModeForProfileType(found.profile.type);
+    if (!mode) {
+      throw new Error(
+        `Credential "${found.name}" (${found.profile.type}) cannot authenticate API requests. The request was not sent.`,
+      );
+    }
+    s.authMode = mode;
+  }
+  logger.info(`Generic HTTP credential set to "${found.name}" (${s.authMode}; values not logged)`);
+});
+
 Given('the API request uses auth mode {string}', async function (mode: string) {
   resetHttpEvidence();
   const normalized = (mode || 'NONE').toUpperCase() as RuntimeAuthMode;
@@ -432,6 +461,7 @@ Given('the API request uses auth mode {string}', async function (mode: string) {
     throw new Error(`Unsupported auth mode "${mode}". Use NONE, BEARER, KEYCLOAK, BASIC, or API_KEY.`);
   }
   state().authMode = normalized;
+  state().credentialName = undefined;
   state().bearerToken = undefined;
   state().apiKeyHeader = undefined;
   state().apiKeyQuery = undefined;
@@ -735,6 +765,7 @@ When(
       bearerToken: s.bearerToken,
       apiKeyHeader: s.apiKeyHeader,
       apiKeyQuery: s.apiKeyQuery,
+      credentialName: s.credentialName,
     });
     const headers = mergeHeadersWithoutAuthConflict(s.headers, auth.headers);
     if (s.contentType && !headers['Content-Type'] && !headers['content-type']) {
@@ -873,6 +904,7 @@ When(
       resolvedBody,
       isForm,
       authMode: s.authMode,
+      credentialName: s.credentialName,
       bearerFromScenarioVariable: s.bearerFromScenarioVariable,
       managedFingerprint: bearerBinding?.fingerprint || s.managedTokenFingerprint,
       tokenGenerationUsed: bearerBinding?.generation,
@@ -1006,6 +1038,7 @@ When(
       bearerToken: s.bearerToken,
       apiKeyHeader: s.apiKeyHeader,
       apiKeyQuery: s.apiKeyQuery,
+      credentialName: s.credentialName,
     });
     const headers = mergeHeadersWithoutAuthConflict(s.headers, auth.headers);
     // Multipart sets its own Content-Type boundary; drop a stale authoring header.
@@ -1073,6 +1106,7 @@ When(
       resolvedBody: null,
       isForm: false,
       authMode: s.authMode,
+      credentialName: s.credentialName,
       bearerFromScenarioVariable: s.bearerFromScenarioVariable,
       managedFingerprint: undefined,
       tokenGenerationUsed: undefined,
@@ -1167,6 +1201,7 @@ When(
       bearerToken: s.bearerToken,
       apiKeyHeader: s.apiKeyHeader,
       apiKeyQuery: s.apiKeyQuery,
+      credentialName: s.credentialName,
     });
     const headers = mergeHeadersWithoutAuthConflict(s.headers, auth.headers);
     delete headers['Content-Type'];
@@ -1244,6 +1279,7 @@ When(
       resolvedBody: null,
       isForm: false,
       authMode: s.authMode,
+      credentialName: s.credentialName,
       bearerFromScenarioVariable: s.bearerFromScenarioVariable,
       managedFingerprint: undefined,
       tokenGenerationUsed: undefined,
@@ -1363,10 +1399,14 @@ Then('the API response status should be {int}', async function (
         snapshot,
       });
       if (recovery.tokenRefreshed && recovery.values) {
-        this.scenarioVars = this.scenarioVars || {};
-        for (const [name, value] of Object.entries(recovery.values)) {
-          this.scenarioVars[name] = value;
-          rememberSensitiveValue(value);
+        if (recovery.skipScenarioVars) {
+          Object.values(recovery.values).forEach(rememberSensitiveValue);
+        } else {
+          this.scenarioVars = this.scenarioVars || {};
+          for (const [name, value] of Object.entries(recovery.values)) {
+            this.scenarioVars[name] = value;
+            rememberSensitiveValue(value);
+          }
         }
       }
       if (recovery.tokenRefreshed && recovery.httpRetried && recovery.values) {
@@ -1658,7 +1698,9 @@ Then('API step {string} {string} expects status {int}', async function (
           actualStatus: response.status(),
           snapshot,
         });
-        if (recovery.tokenRefreshed && recovery.values) {
+        if (recovery.tokenRefreshed && recovery.values && recovery.skipScenarioVars) {
+          Object.values(recovery.values).forEach(rememberSensitiveValue);
+        } else if (recovery.tokenRefreshed && recovery.values) {
           this.scenarioVars = this.scenarioVars || {};
           for (const [name, value] of Object.entries(recovery.values)) {
             this.scenarioVars[name] = value;

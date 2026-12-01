@@ -20,5 +20,13 @@
     "allure-js-commons": "^3.13.0",
     "chai": "^6.2.2",
     "ts-node": "^10.9.2"
+  },
+  "cotesterRunner": {
+    "type": "API",
+    "templateVersion": "1.0.0",
+    "capabilities": [
+      "runtimeCredentialsFile",
+      "jobTokenCache"
+    ]
   }
 }

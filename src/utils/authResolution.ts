@@ -3,6 +3,7 @@ import { envConfig } from '../config/env.config';
 import { logger } from './logger';
 import { hydrateRuntimeCredentialEnv } from './runtimeCredentials';
 import { acquireTokenFromCurlCredential, isTokenCurlCredential } from './tokenCurlAuth';
+import { credentialNotProvidedError, getRuntimeProfile, tokenForProfile } from './credentialProfiles';
 
 export type RuntimeAuthMode = 'NONE' | 'BEARER' | 'KEYCLOAK' | 'BASIC' | 'API_KEY';
 
@@ -18,6 +19,8 @@ export type ResolveAuthOptions = {
   apiKeyHeader?: string;
   /** Query name from the feature. The value always comes from the credential profile. */
   apiKeyQuery?: string;
+  /** Named identity from `the API request uses credential "X"`; its values replace the default profile. */
+  credentialName?: string;
 };
 
 const CONFIG_ERROR =
@@ -51,6 +54,11 @@ export async function resolveRequestAuth(
   if (normalized === 'NONE') {
     logger.debug('API auth mode NONE — no auth headers or query from profile');
     return { headers: {}, query: {} };
+  }
+
+  const credentialName = options?.credentialName?.trim();
+  if (credentialName) {
+    return resolveNamedAuth(normalized, credentialName, options);
   }
 
   if (normalized === 'BEARER') {
@@ -121,6 +129,62 @@ export async function resolveRequestAuth(
     }
     logger.info('API auth mode KEYCLOAK — token obtained (value not logged)');
     return { headers: { Authorization: `Bearer ${token}` }, query: {} };
+  }
+
+  throw new Error(`Unsupported auth mode: ${mode}`);
+}
+
+/** Auth from a named identity; never falls back to the default profile (fail-closed). */
+async function resolveNamedAuth(
+  mode: RuntimeAuthMode,
+  name: string,
+  options: ResolveAuthOptions | undefined,
+): Promise<ResolvedRequestAuth> {
+  const found = getRuntimeProfile(name);
+  if (!found) throw credentialNotProvidedError(name);
+  const { profile } = found;
+  const s = profile.secrets || {};
+  const mismatch = () =>
+    new Error(
+      `Auth mode ${mode} does not match credential "${found.name}" (${profile.type}). ${CONFIG_ERROR}`,
+    );
+
+  if (mode === 'BEARER' || mode === 'KEYCLOAK') {
+    if (!['BEARER_TOKEN', 'TOKEN_CURL', 'KEYCLOAK'].includes(profile.type)) throw mismatch();
+    const token = normalizeBearerToken(
+      options?.bearerToken?.trim() || (await tokenForProfile(found.name, profile)),
+    );
+    if (!token) throw new Error(`Credential "${found.name}" produced no token. ${CONFIG_ERROR}`);
+    logger.info(`API auth ${mode} via credential "${found.name}" — token applied (value not logged)`);
+    return { headers: { Authorization: `Bearer ${token}` }, query: {} };
+  }
+
+  if (mode === 'BASIC') {
+    if (profile.type !== 'BASIC_AUTH') throw mismatch();
+    const username = s.username?.trim();
+    if (!username || !s.password) {
+      throw new Error(`Credential "${found.name}" is missing username/password. ${CONFIG_ERROR}`);
+    }
+    const encoded = Buffer.from(`${username}:${s.password}`, 'utf-8').toString('base64');
+    logger.info(`API auth BASIC via credential "${found.name}" (values not logged)`);
+    return { headers: { Authorization: `Basic ${encoded}` }, query: {} };
+  }
+
+  if (mode === 'API_KEY') {
+    if (profile.type !== 'API_KEY') throw mismatch();
+    const value = s.apiKeyValue?.trim();
+    if (!value) throw new Error(`Credential "${found.name}" has no API key value. ${CONFIG_ERROR}`);
+    const stepQuery = options?.apiKeyQuery?.trim();
+    const stepHeader = options?.apiKeyHeader?.trim();
+    const placement = (s.placement || 'header').trim().toLowerCase();
+    if (stepQuery || (!stepHeader && placement === 'query')) {
+      const queryName = stepQuery || s.queryName?.trim() || 'api_key';
+      logger.info(`API auth API_KEY via credential "${found.name}" — query "${queryName}" (value not logged)`);
+      return { headers: {}, query: { [queryName]: value } };
+    }
+    const headerName = stepHeader || (s.headerName ?? s.keyName)?.trim() || 'X-API-Key';
+    logger.info(`API auth API_KEY via credential "${found.name}" — header "${headerName}" (value not logged)`);
+    return { headers: { [headerName]: value }, query: {} };
   }
 
   throw new Error(`Unsupported auth mode: ${mode}`);

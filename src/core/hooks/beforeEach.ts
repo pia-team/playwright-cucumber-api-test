@@ -52,6 +52,7 @@ function hydrateEnvironmentVariables(world: { scenarioVars?: Record<string, stri
 }
 
 Before(async function (scenario) {
+  delete (global as any).currentAuthToken;
   enterAuthScenario();
   clearAuthScenarioToken();
   markAuthScenarioBoundary();
@@ -125,5 +126,6 @@ After(async function (scenario) {
     await runGeneratedAfter(scenario.pickle?.uri || scenario.gherkinDocument?.uri || '', this);
   } finally {
     setScenarioProjectKey(undefined);
+    delete (global as any).currentAuthToken;
   }
 });

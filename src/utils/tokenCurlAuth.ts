@@ -6,6 +6,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
 import { loadRuntimeCredentialsFile } from './runtimeCredentials';
+import { keycloakTokenUri } from '../config/projectEnv';
 
 const PLACEHOLDER = /\{\{(username|password|client_id|client_secret)\}\}/g;
 
@@ -107,18 +108,55 @@ function requestOnce(
   });
 }
 
-/**
- * Acquire access token from runtime TOKEN_CURL credential file.
- * Sets process.env.API_TOKEN on success.
- */
-export async function acquireTokenFromCurlCredential(): Promise<string> {
-  const file = loadRuntimeCredentialsFile();
-  if (!file || file.type !== 'TOKEN_CURL') {
-    throw new Error(
-      'TOKEN_CURL Credential Profile is required for cURL token acquisition. Token was not acquired.',
-    );
+function trustedHostsFor(hostname: string): Set<string> {
+  const trusted = new Set<string>();
+  trusted.add(hostname.toLowerCase());
+  for (const envUrl of [process.env.COTESTER_API_BASE_URL, process.env.BASE_URL]) {
+    if (!envUrl) continue;
+    try {
+      trusted.add(new URL(envUrl).hostname.toLowerCase());
+    } catch {
+      // ignore
+    }
   }
-  const s = file.secrets || {};
+  return trusted;
+}
+
+function assertTokenHost(url: string): void {
+  const parsed = new URL(url);
+  const trusted = trustedHostsFor(parsed.hostname);
+  if (!hostAllowed(parsed.hostname, trusted)) {
+    throw new Error('Token host is not allowed. Token was not acquired.');
+  }
+  assertNotPrivateIp(parsed.hostname, trusted);
+}
+
+async function fetchToken(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body: string | null,
+  jsonPath: string,
+): Promise<string> {
+  const res = await requestOnce(method, url, headers, body);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`Token endpoint returned HTTP ${res.status}. Token was not acquired.`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(res.body);
+  } catch {
+    throw new Error('Token response could not be parsed. Token was not acquired.');
+  }
+  const token = readJsonPath(json, jsonPath);
+  if (!token) {
+    throw new Error(`Token response missing value at ${jsonPath}. Token was not acquired.`);
+  }
+  return token;
+}
+
+/** Acquire a token from TOKEN_CURL secrets (no env mutation). Used for the default and named profiles. */
+export async function acquireTokenFromCurlSecrets(s: Record<string, string>): Promise<string> {
   const method = (s.tokenMethod || 'POST').trim().toUpperCase();
   const url = (s.tokenUrl || '').trim();
   if (!url) {
@@ -141,37 +179,50 @@ export async function acquireTokenFromCurlCredential(): Promise<string> {
       ? 'application/json'
       : 'application/x-www-form-urlencoded';
   }
+  assertTokenHost(url);
+  return fetchToken(method, url, headers, body, jsonPath);
+}
 
-  const parsed = new URL(url);
-  const trusted = new Set<string>();
-  trusted.add(parsed.hostname.toLowerCase());
-  for (const envUrl of [process.env.COTESTER_API_BASE_URL, process.env.BASE_URL]) {
-    if (!envUrl) continue;
-    try {
-      trusted.add(new URL(envUrl).hostname.toLowerCase());
-    } catch {
-      // ignore
+/** Password-grant token from KEYCLOAK profile secrets (no env mutation). The Keycloak host is trusted. */
+export async function acquireKeycloakTokenFromSecrets(s: Record<string, string>): Promise<string> {
+  for (const key of ['keycloakUrl', 'clientId', 'username', 'password']) {
+    if (isMasked(s[key])) {
+      throw new Error(`KEYCLOAK credential is missing "${key}". Token was not acquired.`);
     }
   }
-  if (!hostAllowed(parsed.hostname, trusted)) {
+  const url = keycloakTokenUri(s.keycloakUrl);
+  const form = new URLSearchParams({
+    grant_type: 'password',
+    client_id: s.clientId,
+    username: s.username,
+    password: s.password,
+  });
+  if (!isMasked(s.clientSecret)) form.set('client_secret', s.clientSecret);
+  const host = new URL(url).hostname.toLowerCase();
+  if (host === 'metadata.google.internal' || host === 'metadata') {
     throw new Error('Token host is not allowed. Token was not acquired.');
   }
-  assertNotPrivateIp(parsed.hostname, trusted);
+  return fetchToken(
+    'POST',
+    url,
+    { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+    form.toString(),
+    '$.access_token',
+  );
+}
 
-  const res = await requestOnce(method, url, headers, body);
-  if (res.status < 200 || res.status >= 300) {
-    throw new Error(`Token endpoint returned HTTP ${res.status}. Token was not acquired.`);
+/**
+ * Acquire access token from runtime TOKEN_CURL credential file.
+ * Sets process.env.API_TOKEN on success.
+ */
+export async function acquireTokenFromCurlCredential(): Promise<string> {
+  const file = loadRuntimeCredentialsFile();
+  if (!file || file.type !== 'TOKEN_CURL') {
+    throw new Error(
+      'TOKEN_CURL Credential Profile is required for cURL token acquisition. Token was not acquired.',
+    );
   }
-  let json: unknown;
-  try {
-    json = JSON.parse(res.body);
-  } catch {
-    throw new Error('Token response could not be parsed. Token was not acquired.');
-  }
-  const token = readJsonPath(json, jsonPath);
-  if (!token) {
-    throw new Error(`Token response missing value at ${jsonPath}. Token was not acquired.`);
-  }
+  const token = await acquireTokenFromCurlSecrets(file.secrets || {});
   process.env.API_TOKEN = token;
   return token;
 }

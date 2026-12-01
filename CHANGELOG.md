@@ -125,3 +125,17 @@ Kanıt / doğrulama: api-runner.unit 196/196 ve api-runner.mock-e2e 1/1 PASS (20
 API multipart gönderimi varsayılan application/json başlığını taşımaz; sunucu multipart/form-data ve boundary görür. JSON, form-urlencoded ve raw gövde isteklerinde varsayılan JSON başlığı durur.
 
 Kanıt / doğrulama: tests/multipartContentType.test.ts 3/3 geçti (yerel HTTP). API-DC-04 bu kabukta koşulmadı.
+
+<!-- CHANGELOG:ENTRY {"bump": "patch", "date": "2026-11-20T23:04:50+03:00", "evidence": "npm run test:unit 202/202", "id": "2026-11-20-legacy-token-leak", "summary": "global.currentAuthToken her senaryo başında ve teardown sonrasında temizlenir; package.json cotesterRunner (API, runtimeCredentialsFile, jobTokenCache).", "title": "Senaryolar arası token sızıntısı kapatıldı, cotesterRunner metadata", "version": "0.8.4"} -->
+## 0.8.4 — Senaryolar arası token sızıntısı kapatıldı, cotesterRunner metadata
+
+global.currentAuthToken her senaryo başında ve teardown sonrasında temizlenir; package.json cotesterRunner (API, runtimeCredentialsFile, jobTokenCache).
+
+Kanıt / doğrulama: npm run test:unit 202/202
+
+<!-- CHANGELOG:ENTRY {"bump": "minor", "date": "2026-11-21T17:31:03+03:00", "evidence": "tests/credentialProfiles.test.ts 9/9; npm run test:unit 211/211; tsc clean", "id": "auth-faz2-named-credentials", "summary": "New step 'the API request uses credential \"X\"' selects a named Credential Profile for the next requests. Supports BEARER_TOKEN, TOKEN_CURL, KEYCLOAK, BASIC_AUTH and API_KEY. Uses the BE token while valid and renews only that name's token on an unexpected 401. Expected 401/403 checks and scenario variables are unchanged; unknown names fail before sending.", "title": "Named credentials in API tests", "version": "0.9.0"} -->
+## 0.9.0 — Named credentials in API tests
+
+New step 'the API request uses credential "X"' selects a named Credential Profile for the next requests. Supports BEARER_TOKEN, TOKEN_CURL, KEYCLOAK, BASIC_AUTH and API_KEY. Uses the BE token while valid and renews only that name's token on an unexpected 401. Expected 401/403 checks and scenario variables are unchanged; unknown names fail before sending.
+
+Kanıt / doğrulama: tests/credentialProfiles.test.ts 9/9; npm run test:unit 211/211; tsc clean
